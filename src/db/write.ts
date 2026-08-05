@@ -321,7 +321,7 @@ export async function promoteMemory(
 export async function softDeleteMemory(
   db: Db,
   memoryId: string,
-  reason: "user" | "retention" | "prune" = "user"
+  reason: "user" | "retention" | "prune" | "merge" = "user"
 ): Promise<void> {
   await db.transaction(async (tx) => {
     const [m] = await tx

@@ -30,11 +30,12 @@ import {
   type SessionState,
 } from "./context.js";
 import {
-  enqueueEvent, writeCheckpoint,
+  enqueueEvent, writeCheckpoint, upsertMemory,
   readLatestCheckpoint, readLatestCheckpointForProject,
+  promoteMemory,
   type CheckpointData,
 } from "../db/write.js";
-import { buildMemoryPack } from "../db/retrieve.js";
+import { buildMemoryPack, upsertEmbedding } from "../db/retrieve.js";
 import { writeMemoryMd, writeCheckpointMd } from "./render.js";
 import { startObserver } from "../observer/observer.js";
 
@@ -262,6 +263,96 @@ export const CodememLibsql: Plugin = async ({ client, directory }) => {
   }
 
   // ─────────────────────────────────────────────
+  // Note auto-categorization — reads session-scoped "note" memories,
+  // asks the LLM to re-categorize them, updates in-place, auto-promotes
+  // high-quality kinds to project scope.
+  // Runs at compaction time, fire-and-forget from onSessionCompacting.
+  // ─────────────────────────────────────────────
+
+  const AUTO_PROMOTE_KINDS = new Set<MemoryKind>(["decision", "rule", "bugfix", "discovery"]);
+
+  async function categorizeSessionNotes(state: SessionState): Promise<void> {
+    const notes = await db.all<{ id: string; title: string; body: string }>(
+      sql`SELECT id, title, body FROM memories
+          WHERE session_id = ${state.sessionId}
+            AND scope = 'session' AND kind = 'note' AND active = 1
+          ORDER BY created_at ASC`
+    );
+
+    if (notes.length === 0) return;
+
+    const cpUrl = process.env.CODEMEM_COMPRESS_URL ?? "https://api.anthropic.com/v1/messages";
+    const cpKey = process.env.ANTHROPIC_API_KEY;
+
+    try {
+      const res = await fetch(cpUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(cpKey ? { "x-api-key": cpKey } : {}),
+        },
+        body: JSON.stringify({
+          model:      process.env.CODEMEM_COMPRESS_MODEL ?? "claude-haiku-4-5-20251001",
+          max_tokens: 400,
+          messages: [{
+            role: "user",
+            content: `Categorize each note into one of these kinds: bugfix, feature, refactor, change, discovery, decision, exploration, fact, rule, note.
+Return ONLY a JSON array of objects with "id" and "kind" fields. Keep "note" for items that don't clearly fit another category.
+
+Notes:
+${notes.map((n: { id: string; title: string; body: string }) => `### ${n.id}\n${n.title}\n${n.body}`).join("\n\n")}`,
+          }],
+        }),
+      });
+
+      if (!res.ok) return;
+
+      const data = await res.json() as { content: { type: string; text: string }[] };
+      const textBlock = data.content.find(b => b.type === "text");
+      if (!textBlock) return;
+
+      const categorizations = JSON.parse(textBlock.text.trim()) as { id: string; kind: MemoryKind }[];
+
+      for (const c of categorizations) {
+        const original = notes.find((n: { id: string; title: string; body: string }) => n.id === c.id);
+        if (!original || c.kind === "note") continue;
+
+        // Update kind in-place (bumps version)
+        await upsertMemory(db, {
+          id:        c.id,
+          projectId: state.projectId,
+          sessionId: state.sessionId,
+          scope:     "session",
+          kind:      c.kind,
+          quality:   "high",
+          title:     original.title,
+          body:      original.body,
+        });
+
+        // Auto-promote high-quality kinds to project scope
+        if (AUTO_PROMOTE_KINDS.has(c.kind)) {
+          try {
+            const promotedId = await promoteMemory(db, c.id, "project");
+
+            // Copy vec0 embedding to promoted row
+            const vecRow = await db.all<{ embedding: unknown }>(
+              sql`SELECT embedding FROM memories_vec WHERE memory_id = ${c.id}`
+            );
+            if (vecRow[0]?.embedding) {
+              await db.run(sql`
+                INSERT OR REPLACE INTO memories_vec (memory_id, embedding)
+                VALUES (${promotedId}, ${vecRow[0].embedding})
+              `);
+            }
+          } catch { /* promotion is best-effort */ }
+        }
+      }
+    } catch {
+      // Best-effort — categorization failure should not break compaction
+    }
+  }
+
+  // ─────────────────────────────────────────────
   // HOOK: experimental.session.compacting
   // Fires before the LLM generates a continuation summary
   //
@@ -306,6 +397,9 @@ export const CodememLibsql: Plugin = async ({ client, directory }) => {
         output.context.push(pack);
       }
     } catch { /* safe to skip */ }
+
+    // Auto-categorize session scratchpad notes (fire-and-forget)
+    categorizeSessionNotes(state).catch(() => {});
 
     // Inject the checkpoint into compaction context
     if (cpId) {
@@ -512,6 +606,38 @@ ${mems.map((m: { kind: string; title: string; body: string }) => `- [${m.kind}] 
           });
 
           return `Memory saved (id: ${memId.slice(0, 8)}…)`;
+        },
+      }),
+
+      note: tool({
+        description:
+          "Append a quick free-form note to the session scratchpad. " +
+          "The system will automatically categorize and route it at compaction time. " +
+          "Use this for scattered findings, observations, or things to revisit later.",
+        args: {
+          body:  tool.schema.string().describe("The note content — free-form text"),
+          title: tool.schema.string().optional().describe("Optional short title (auto-generated if omitted)"),
+        },
+        async execute(args, ctx) {
+          const { upsertMemory } = await import("../db/write.js");
+          const { randomUUID }   = await import("node:crypto");
+
+          const state = getSession(ctx.sessionID);
+          const turnCount = state?.turnCount ?? 0;
+
+          const memId = await upsertMemory(db, {
+            id:        randomUUID(),
+            projectId,
+            sessionId: ctx.sessionID,
+            scope:     "session",
+            kind:      "note",
+            quality:   "medium",
+            title:     args.title ?? `Note from turn ${turnCount}`,
+            body:      args.body,
+            toolName:  "note",
+          });
+
+          return `Note saved (id: ${memId.slice(0, 8)}…). It will be categorized at compaction.`;
         },
       }),
 

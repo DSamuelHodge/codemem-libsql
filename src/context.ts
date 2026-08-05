@@ -11,6 +11,7 @@
 
 import { createDb, runMigrations, type DbConfig } from "./db/migrate.js";
 import { sweepExpiredLocks } from "./db/write.js";
+import { dreamMaintenance } from "./db/maintain.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -53,6 +54,12 @@ export async function getDb(): Promise<Db> {
 
   // Sweep stale locks every 60s
   setInterval(() => sweepExpiredLocks(_db!), 60_000).unref();
+
+  // Dream maintenance: merge duplicate memories (default every 7 days)
+  const dreamIntervalMs = parseInt(
+    process.env.CODEMEM_DREAM_INTERVAL_MS ?? String(7 * 24 * 60 * 60 * 1000), 10
+  );
+  setInterval(() => dreamMaintenance(_db!).catch(() => {}), dreamIntervalMs).unref();
 
   if (!process.env.CODEMEM_EMBED_URL) {
     console.warn("[codemem-libsql] CODEMEM_EMBED_URL not set — semantic search disabled, FTS5 only");
