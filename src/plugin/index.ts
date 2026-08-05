@@ -19,6 +19,7 @@
  */
 
 import type { Plugin } from "@opencode-ai/plugin";
+import { sql } from "drizzle-orm";
 import {
   getDb,
   createSession,
@@ -28,9 +29,14 @@ import {
   CHECKPOINT_EVERY_N_TURNS,
   type SessionState,
 } from "./context.js";
-import { enqueueEvent, writeCheckpoint } from "../db/write.js";
-import { buildMemoryPack } from "../db/retrieve.js";
-import { readLatestCheckpoint } from "../db/write.js";
+import {
+  enqueueEvent, writeCheckpoint, upsertMemory,
+  readLatestCheckpoint, readLatestCheckpointForProject,
+  promoteMemory,
+  type CheckpointData,
+} from "../db/write.js";
+import { buildMemoryPack, upsertEmbedding } from "../db/retrieve.js";
+import { writeMemoryMd, writeCheckpointMd } from "./render.js";
 import { startObserver } from "../observer/observer.js";
 
 // ─────────────────────────────────────────────
@@ -78,6 +84,8 @@ export const CodememLibsql: Plugin = async ({ client, directory }) => {
         const state = getSession(sessionId);
         if (state) {
           await maybeWriteCheckpoint(db, state, true);
+          // Fire-and-forget: render checkpoint.md to project root
+          writeCheckpointMd(db, sessionId, directory).catch(() => {});
         }
         deleteSession(sessionId);
       }
@@ -217,7 +225,10 @@ export const CodememLibsql: Plugin = async ({ client, directory }) => {
     // 2. Latest checkpoint ("where you left off")
     if (sessionId) {
       try {
-        const cp = await readLatestCheckpoint(db, sessionId);
+        let cp = await readLatestCheckpoint(db, sessionId);
+        if (!cp) {
+          cp = await readLatestCheckpointForProject(db, pId);
+        }
         if (cp) {
           const cpLines = [
             "## Where you left off",
@@ -252,6 +263,96 @@ export const CodememLibsql: Plugin = async ({ client, directory }) => {
   }
 
   // ─────────────────────────────────────────────
+  // Note auto-categorization — reads session-scoped "note" memories,
+  // asks the LLM to re-categorize them, updates in-place, auto-promotes
+  // high-quality kinds to project scope.
+  // Runs at compaction time, fire-and-forget from onSessionCompacting.
+  // ─────────────────────────────────────────────
+
+  const AUTO_PROMOTE_KINDS = new Set<MemoryKind>(["decision", "rule", "bugfix", "discovery"]);
+
+  async function categorizeSessionNotes(state: SessionState): Promise<void> {
+    const notes = await db.all<{ id: string; title: string; body: string }>(
+      sql`SELECT id, title, body FROM memories
+          WHERE session_id = ${state.sessionId}
+            AND scope = 'session' AND kind = 'note' AND active = 1
+          ORDER BY created_at ASC`
+    );
+
+    if (notes.length === 0) return;
+
+    const cpUrl = process.env.CODEMEM_COMPRESS_URL ?? "https://api.anthropic.com/v1/messages";
+    const cpKey = process.env.ANTHROPIC_API_KEY;
+
+    try {
+      const res = await fetch(cpUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(cpKey ? { "x-api-key": cpKey } : {}),
+        },
+        body: JSON.stringify({
+          model:      process.env.CODEMEM_COMPRESS_MODEL ?? "claude-haiku-4-5-20251001",
+          max_tokens: 400,
+          messages: [{
+            role: "user",
+            content: `Categorize each note into one of these kinds: bugfix, feature, refactor, change, discovery, decision, exploration, fact, rule, note.
+Return ONLY a JSON array of objects with "id" and "kind" fields. Keep "note" for items that don't clearly fit another category.
+
+Notes:
+${notes.map((n: { id: string; title: string; body: string }) => `### ${n.id}\n${n.title}\n${n.body}`).join("\n\n")}`,
+          }],
+        }),
+      });
+
+      if (!res.ok) return;
+
+      const data = await res.json() as { content: { type: string; text: string }[] };
+      const textBlock = data.content.find(b => b.type === "text");
+      if (!textBlock) return;
+
+      const categorizations = JSON.parse(textBlock.text.trim()) as { id: string; kind: MemoryKind }[];
+
+      for (const c of categorizations) {
+        const original = notes.find((n: { id: string; title: string; body: string }) => n.id === c.id);
+        if (!original || c.kind === "note") continue;
+
+        // Update kind in-place (bumps version)
+        await upsertMemory(db, {
+          id:        c.id,
+          projectId: state.projectId,
+          sessionId: state.sessionId,
+          scope:     "session",
+          kind:      c.kind,
+          quality:   "high",
+          title:     original.title,
+          body:      original.body,
+        });
+
+        // Auto-promote high-quality kinds to project scope
+        if (AUTO_PROMOTE_KINDS.has(c.kind)) {
+          try {
+            const promotedId = await promoteMemory(db, c.id, "project");
+
+            // Copy vec0 embedding to promoted row
+            const vecRow = await db.all<{ embedding: unknown }>(
+              sql`SELECT embedding FROM memories_vec WHERE memory_id = ${c.id}`
+            );
+            if (vecRow[0]?.embedding) {
+              await db.run(sql`
+                INSERT OR REPLACE INTO memories_vec (memory_id, embedding)
+                VALUES (${promotedId}, ${vecRow[0].embedding})
+              `);
+            }
+          } catch { /* promotion is best-effort */ }
+        }
+      }
+    } catch {
+      // Best-effort — categorization failure should not break compaction
+    }
+  }
+
+  // ─────────────────────────────────────────────
   // HOOK: experimental.session.compacting
   // Fires before the LLM generates a continuation summary
   //
@@ -272,8 +373,13 @@ export const CodememLibsql: Plugin = async ({ client, directory }) => {
     const state = getSession(input.sessionID);
     if (!state) return;
 
+    // Generate checkpoint fields via LLM — OUTSIDE the transaction
+    const cpUrl = process.env.CODEMEM_COMPRESS_URL ?? "https://api.anthropic.com/v1/messages";
+    const cpKey = process.env.ANTHROPIC_API_KEY;
+    const generatedFields = await generateCheckpointFields(state, cpUrl, cpKey);
+
     // Write checkpoint transactionally — no file, no race
-    const cpId = await maybeWriteCheckpoint(db, state, true);
+    const cpId = await maybeWriteCheckpoint(db, state, true, generatedFields);
 
     // Inject memory pack so the compactor includes relevant context
     const query = state.lastUserMessage ?? "session progress";
@@ -291,6 +397,9 @@ export const CodememLibsql: Plugin = async ({ client, directory }) => {
         output.context.push(pack);
       }
     } catch { /* safe to skip */ }
+
+    // Auto-categorize session scratchpad notes (fire-and-forget)
+    categorizeSessionNotes(state).catch(() => {});
 
     // Inject the checkpoint into compaction context
     if (cpId) {
@@ -320,6 +429,61 @@ Decisions: ${cp.decisions ? JSON.parse(cp.decisions).join("; ") : "none"}
         pendingEvents: state.pendingEvents.length,
       },
     });
+
+    // Fire-and-forget: render MEMORY.md to project root
+    writeMemoryMd(db, state.projectId, directory).catch(() => {});
+  }
+
+  // ─────────────────────────────────────────────
+  // Checkpoint field generation — calls the LLM to extract structured
+  // checkpoint fields from session context. Runs OUTSIDE the transaction
+  // so the write lock is held for milliseconds, not API-call duration.
+  // ─────────────────────────────────────────────
+
+  async function generateCheckpointFields(
+    state: SessionState,
+    compressionUrl: string,
+    compressionKey?: string,
+  ): Promise<Partial<CheckpointData>> {
+    try {
+      const mems = await db.all<{ title: string; body: string; kind: string }>(
+        sql`SELECT title, body, kind FROM memories
+            WHERE session_id = ${state.sessionId} AND active = 1
+            ORDER BY created_at DESC LIMIT 10`
+      );
+
+      const res = await fetch(compressionUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type":  "application/json",
+          ...(compressionKey ? { "x-api-key": compressionKey } : {}),
+        },
+        body: JSON.stringify({
+          model:      process.env.CODEMEM_COMPRESS_MODEL ?? "claude-haiku-4-5-20251001",
+          max_tokens: 300,
+          messages: [{
+            role: "user",
+            content: `Given the following session context, extract structured checkpoint fields.
+Return ONLY a JSON object with these keys: goal, lastAction, nextAction, blockers, decisions (array), openQuestions (array), filesChanged (array), contextNotes.
+
+Last user message: ${state.lastUserMessage ?? "(none)"}
+Turn count: ${state.turnCount}
+Recent memories:
+${mems.map((m: { kind: string; title: string; body: string }) => `- [${m.kind}] ${m.title}: ${m.body}`).join("\n")}`,
+          }],
+        }),
+      });
+
+      if (!res.ok) return {};
+
+      const data = await res.json() as { content: { type: string; text: string }[] };
+      const textBlock = data.content.find(b => b.type === "text");
+      if (!textBlock) return {};
+
+      return JSON.parse(textBlock.text.trim());
+    } catch {
+      return {};
+    }
   }
 
   // ─────────────────────────────────────────────
@@ -329,19 +493,19 @@ Decisions: ${cp.decisions ? JSON.parse(cp.decisions).join("; ") : "none"}
   async function maybeWriteCheckpoint(
     db: Awaited<ReturnType<typeof getDb>>,
     state: SessionState,
-    force: boolean
+    force: boolean,
+    generatedFields?: Partial<CheckpointData>,
   ): Promise<string | null> {
     if (!force && state.turnCount % CHECKPOINT_EVERY_N_TURNS !== 0) return null;
 
     try {
       const cpId = await writeCheckpoint(db, {
-        projectId:  state.projectId,
-        sessionId:  state.sessionId,
-        status:     "active",
-        turnCount:  state.turnCount,
-        // goal / next_action / etc. are filled by the LLM via the compaction hook;
-        // here we write what we know programmatically
-        contextNotes: `${state.pendingEvents.length} events pending compression`,
+        projectId:     state.projectId,
+        sessionId:     state.sessionId,
+        status:        "active",
+        turnCount:     state.turnCount,
+        contextNotes:  `${state.pendingEvents.length} events pending compression`,
+        ...generatedFields,
       });
       state.lastCheckpointId = cpId;
       return cpId;
@@ -442,6 +606,38 @@ Decisions: ${cp.decisions ? JSON.parse(cp.decisions).join("; ") : "none"}
           });
 
           return `Memory saved (id: ${memId.slice(0, 8)}…)`;
+        },
+      }),
+
+      note: tool({
+        description:
+          "Append a quick free-form note to the session scratchpad. " +
+          "The system will automatically categorize and route it at compaction time. " +
+          "Use this for scattered findings, observations, or things to revisit later.",
+        args: {
+          body:  tool.schema.string().describe("The note content — free-form text"),
+          title: tool.schema.string().optional().describe("Optional short title (auto-generated if omitted)"),
+        },
+        async execute(args, ctx) {
+          const { upsertMemory } = await import("../db/write.js");
+          const { randomUUID }   = await import("node:crypto");
+
+          const state = getSession(ctx.sessionID);
+          const turnCount = state?.turnCount ?? 0;
+
+          const memId = await upsertMemory(db, {
+            id:        randomUUID(),
+            projectId,
+            sessionId: ctx.sessionID,
+            scope:     "session",
+            kind:      "note",
+            quality:   "medium",
+            title:     args.title ?? `Note from turn ${turnCount}`,
+            body:      args.body,
+            toolName:  "note",
+          });
+
+          return `Note saved (id: ${memId.slice(0, 8)}…). It will be categorized at compaction.`;
         },
       }),
 

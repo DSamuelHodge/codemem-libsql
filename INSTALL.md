@@ -51,6 +51,8 @@ creates the new schema, and backfills all rows. Safe to re-run.
 | `CODEMEM_SQL_LOG` | — | Set to `1` to log all SQL |
 | `CODEMEM_OBSERVER_POLL_MS` | `5000` | How often the observer polls for pending events |
 | `CODEMEM_OBSERVER_BATCH` | `10` | Events per observer batch |
+| `CODEMEM_DREAM_INTERVAL_MS` | `604800000` (7 days) | How often the Dream maintenance cycle merges duplicate memories |
+| `CODEMEM_DREAM_THRESHOLD` | `0.85` | Minimum fused score to consider two memories duplicates |
 
 ---
 
@@ -101,6 +103,7 @@ No schema changes needed between local-only and team mode.
 |---|---|
 | `recall <query>` | Hybrid search across all memories |
 | `remember <title> <body>` | Explicitly save a memory |
+| `note <body>` | Append a free-form session scratchpad note (auto-categorized at compaction) |
 | `forget <id>` | Remove a memory by ID |
 
 ---

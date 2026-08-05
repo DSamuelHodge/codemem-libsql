@@ -1,4 +1,4 @@
-/**
+.t/**
  * tests/integration.test.ts
  *
  * End-to-end tests for the three critical paths:

@@ -12,7 +12,7 @@ import { drizzle } from "drizzle-orm/libsql";
 import { createClient } from "@libsql/client";
 import { migrate } from "drizzle-orm/libsql/migrator";
 import { sql } from "drizzle-orm";
-import { VIRTUAL_TABLE_SQL } from "./schema.js";
+import { VIRTUAL_TABLE_SQL, VEC0_SQL } from "./schema.js";
 
 // ─────────────────────────────────────────────
 // Connection factory
@@ -285,12 +285,61 @@ interface Migration {
   up: string;
 }
 
+/**
+ * Split SQL statements on semicolons, but handle trigger bodies
+ * which contain semicolons inside BEGIN...END blocks.
+ */
+function splitSqlStatements(sql: string): string[] {
+  const stmts: string[] = [];
+  let current = "";
+  let inTrigger = false;
+
+  for (const line of sql.split("\n")) {
+    const trimmed = line.trim();
+
+    // Skip comment-only lines for splitting purposes
+    const isComment = trimmed.startsWith("--");
+
+    // Track trigger body state
+    if (!isComment && trimmed.match(/^CREATE\s+TRIGGER/i)) {
+      inTrigger = true;
+    }
+
+    current += line + "\n";
+
+    // Check for END; which closes a trigger body
+    if (inTrigger && trimmed.match(/^END\s*;?\s*$/i)) {
+      inTrigger = false;
+      stmts.push(current.trim());
+      current = "";
+    }
+    // Regular statement ending with semicolon (not inside trigger, not a comment)
+    else if (!inTrigger && !isComment && trimmed.endsWith(";")) {
+      stmts.push(current.trim());
+      current = "";
+    }
+  }
+
+  // Push any remaining SQL
+  if (current.trim()) {
+    stmts.push(current.trim());
+  }
+
+  return stmts.filter(Boolean);
+}
+
 const MIGRATIONS: Migration[] = [
   { version: 1, description: "initial schema",          up: M001_INITIAL },
-  { version: 2, description: "codemem upgrade mapping", up: M002_CODEMEM_UPGRADE },
   { version: 4, description: "FTS5 + vec0 virtual tables", up: M004_VIRTUAL_TABLES },
+  // M002 (codemem upgrade) is opt-in — only runs when opts.fromCodemem is true
   // M003 (opencode-mem import) is opt-in — call importFromOpencodeMem() separately
 ];
+
+const MIGRATION_CODEMEM: Migration = {
+  version: 2,
+  description: "codemem upgrade mapping",
+  up: M002_CODEMEM_UPGRADE,
+};
 
 export async function runMigrations(
   db: ReturnType<typeof createDb>,
@@ -306,7 +355,7 @@ export async function runMigrations(
   // If upgrading in-place from codemem, rename their table before we CREATE ours
   if (opts.fromCodemem) {
     await db.run(sql`
-      ALTER TABLE IF EXISTS memories RENAME TO memories_old
+      ALTER TABLE memories RENAME TO memories_old
     `);
   }
 
@@ -322,31 +371,51 @@ export async function runMigrations(
     // First run — table doesn't exist yet, will be created by M001
   }
 
+  // Collect all pending migrations — all are committed atomically in one transaction
+  const pending: Migration[] = [];
   for (const m of MIGRATIONS) {
-    if (applied.has(m.version)) continue;
+    if (!applied.has(m.version)) {
+      pending.push(m);
+    }
+  }
+  if (opts.fromCodemem && !applied.has(MIGRATION_CODEMEM.version)) {
+    pending.push(MIGRATION_CODEMEM);
+  }
 
-    console.log(`[codemem-libsql] applying migration ${m.version}: ${m.description}`);
+  if (pending.length > 0) {
+    console.log(`[codemem-libsql] applying ${pending.length} migration(s): ${pending.map(m => m.version).join(', ')}`);
 
-    // Each migration runs in a single transaction
+    // Run all migration statements in a single transaction for atomicity.
+    // All pending migrations are committed together or all rolled back.
     await db.transaction(async (tx) => {
-      // Split on semicolons for multi-statement migrations,
-      // filtering empty strings from trailing semicolons
-      const stmts = m.up
-        .split(";")
-        .map((s) => s.trim())
-        .filter(Boolean);
+      for (const m of pending) {
+        const stmts = splitSqlStatements(m.up);
 
-      for (const stmt of stmts) {
-        await tx.run(sql.raw(stmt));
+        for (const stmt of stmts) {
+          await tx.run(sql.raw(stmt));
+        }
+
+        await tx.run(sql`
+          INSERT INTO schema_migrations (version, description)
+          VALUES (${m.version}, ${m.description})
+        `);
       }
-
-      await tx.run(sql`
-        INSERT INTO schema_migrations (version, description)
-        VALUES (${m.version}, ${m.description})
-      `);
     });
 
-    console.log(`[codemem-libsql] migration ${m.version} done`);
+    console.log(`[codemem-libsql] migrations done`);
+  }
+
+  // vec0 is a libSQL extension only available in Turso/libSQL server builds
+  // Try to create it outside the transaction — if it fails, vector search is unavailable
+  try {
+    await db.run(sql.raw(VEC0_SQL));
+  } catch (e: any) {
+    const msg = e.message ?? e.cause?.message ?? String(e);
+    if (msg.includes('no such module') || msg.includes('vec0')) {
+      console.warn(`[codemem-libsql] vec0 extension not available — vector search disabled`);
+    } else {
+      throw e;
+    }
   }
 
   // Optional: import from opencode-mem DB

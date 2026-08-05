@@ -40,17 +40,25 @@ async function acquireLock(db: Db, scope: string, holder: string): Promise<boole
   const expires = now + Math.floor(LOCK_TTL_MS / 1000);
 
   try {
-    // Atomic: INSERT OR REPLACE only if no live lock exists
-    await db.run(sql`
-      INSERT INTO writer_lock (scope, holder, acquired_at, expires_at)
-      VALUES (${scope}, ${holder}, ${now}, ${expires})
-      ON CONFLICT(scope) DO UPDATE SET
-        holder      = excluded.holder,
-        acquired_at = excluded.acquired_at,
-        expires_at  = excluded.expires_at
-      WHERE writer_lock.expires_at < ${now}   -- only steal expired locks
-    `);
-    return true;
+    // Sweep expired locks for this scope, then try INSERT.
+    // If scope is already held by a non-expired lock, the UNIQUE constraint
+    // on scope prevents the insert → we return false.
+    await db.delete(writerLock).where(
+      sql`scope = ${scope} AND expires_at < ${now}`
+    );
+
+    try {
+      await db.insert(writerLock).values({
+        scope,
+        holder,
+        acquired_at: new Date(now * 1000),
+        expires_at: new Date(expires * 1000),
+      });
+      return true;
+    } catch {
+      // Scope already locked by another holder
+      return false;
+    }
   } catch {
     return false;
   }
@@ -98,6 +106,7 @@ export async function writeCheckpoint(db: Db, data: CheckpointData): Promise<str
   try {
     const id = randomUUID();
 
+    // Transactional write — atomic snapshot, no partial state visible to readers.
     await db.transaction(async (tx) => {
       await tx.insert(checkpoints).values({
         id,
@@ -129,7 +138,19 @@ export async function readLatestCheckpoint(db: Db, sessionId: string) {
     .select()
     .from(checkpoints)
     .where(eq(checkpoints.session_id, sessionId))
-    .orderBy(sql`created_at DESC`)
+    .orderBy(sql`${checkpoints.created_at} DESC, rowid DESC`)
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+// Read latest checkpoint for a project — used as fallback when session-specific lookup returns null
+// (e.g., when resuming a new session in a project that had a checkpoint from a prior session)
+export async function readLatestCheckpointForProject(db: Db, projectId: string) {
+  const rows = await db
+    .select()
+    .from(checkpoints)
+    .where(eq(checkpoints.project_id, projectId))
+    .orderBy(sql`${checkpoints.created_at} DESC, rowid DESC`)
     .limit(1);
   return rows[0] ?? null;
 }
@@ -171,6 +192,7 @@ export async function upsertMemory(db: Db, data: MemoryData): Promise<string> {
   try {
     const id = data.id ?? randomUUID();
 
+    // Transactional upsert — no partial state visible to readers.
     await db.transaction(async (tx) => {
       await tx
         .insert(memories)
@@ -257,7 +279,9 @@ export async function promoteMemory(
   db: Db,
   memoryId: string,
   toScope: "project" | "global"
-): Promise<void> {
+): Promise<string> {
+  let promotedId = "";
+
   await db.transaction(async (tx) => {
     const [existing] = await tx
       .select()
@@ -267,7 +291,7 @@ export async function promoteMemory(
 
     if (!existing) throw new Error(`Memory ${memoryId} not found`);
 
-    const promotedId = randomUUID();
+    promotedId = randomUUID();
 
     // Insert a new promoted row referencing the original
     await tx.insert(memories).values({
@@ -286,6 +310,8 @@ export async function promoteMemory(
       .set({ active: false, updated_at: new Date() })
       .where(eq(memories.id, memoryId));
   });
+
+  return promotedId;
 }
 
 // ─────────────────────────────────────────────
@@ -295,7 +321,7 @@ export async function promoteMemory(
 export async function softDeleteMemory(
   db: Db,
   memoryId: string,
-  reason: "user" | "retention" | "prune" = "user"
+  reason: "user" | "retention" | "prune" | "merge" = "user"
 ): Promise<void> {
   await db.transaction(async (tx) => {
     const [m] = await tx
@@ -325,5 +351,5 @@ export async function softDeleteMemory(
 
 export async function sweepExpiredLocks(db: Db) {
   const now = Math.floor(Date.now() / 1000);
-  await db.delete(writerLock).where(lt(writerLock.expires_at, now));
+  await db.delete(writerLock).where(lt(writerLock.expires_at, new Date(now * 1000)));
 }
