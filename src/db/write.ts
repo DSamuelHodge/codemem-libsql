@@ -143,6 +143,18 @@ export async function readLatestCheckpoint(db: Db, sessionId: string) {
   return rows[0] ?? null;
 }
 
+// Read latest checkpoint for a project — used as fallback when session-specific lookup returns null
+// (e.g., when resuming a new session in a project that had a checkpoint from a prior session)
+export async function readLatestCheckpointForProject(db: Db, projectId: string) {
+  const rows = await db
+    .select()
+    .from(checkpoints)
+    .where(eq(checkpoints.project_id, projectId))
+    .orderBy(sql`${checkpoints.created_at} DESC, rowid DESC`)
+    .limit(1);
+  return rows[0] ?? null;
+}
+
 // ─────────────────────────────────────────────
 // Memory upsert  (replaces dual-write to MEMORY.md + SQLite)
 // ─────────────────────────────────────────────
@@ -267,7 +279,9 @@ export async function promoteMemory(
   db: Db,
   memoryId: string,
   toScope: "project" | "global"
-): Promise<void> {
+): Promise<string> {
+  let promotedId = "";
+
   await db.transaction(async (tx) => {
     const [existing] = await tx
       .select()
@@ -277,7 +291,7 @@ export async function promoteMemory(
 
     if (!existing) throw new Error(`Memory ${memoryId} not found`);
 
-    const promotedId = randomUUID();
+    promotedId = randomUUID();
 
     // Insert a new promoted row referencing the original
     await tx.insert(memories).values({
@@ -296,6 +310,8 @@ export async function promoteMemory(
       .set({ active: false, updated_at: new Date() })
       .where(eq(memories.id, memoryId));
   });
+
+  return promotedId;
 }
 
 // ─────────────────────────────────────────────

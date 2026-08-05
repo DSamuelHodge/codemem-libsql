@@ -20,8 +20,10 @@ import { eq, sql, and } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import type { Db } from "../context.js";
 import { rawEvents, type MemoryKind } from "../db/schema.js";
-import { upsertMemory } from "../db/write.js";
+import { upsertMemory, promoteMemory } from "../db/write.js";
 import { upsertEmbedding } from "../db/retrieve.js";
+
+const AUTO_PROMOTE_KINDS = new Set<MemoryKind>(["decision", "rule", "bugfix", "discovery"]);
 
 const OBSERVER_POLL_MS    = parseInt(process.env.CODEMEM_OBSERVER_POLL_MS  ?? "5000",  10);
 const OBSERVER_BATCH_SIZE = parseInt(process.env.CODEMEM_OBSERVER_BATCH    ?? "10",    10);
@@ -204,6 +206,24 @@ export function startObserver(db: Db): () => void {
             );
             if (embedding) {
               await upsertEmbedding(db, memId, embedding);
+            }
+
+            // Auto-promote high-quality decision/rule/bugfix/discovery memories to project scope
+            if (compressed.quality === "high" && AUTO_PROMOTE_KINDS.has(compressed.kind)) {
+              try {
+                const promotedId = await promoteMemory(db, memId, "project");
+
+                // Copy vec0 embedding to promoted row so semantic search finds it
+                const vecRow = await db.all<{ embedding: unknown }>(
+                  sql`SELECT embedding FROM memories_vec WHERE memory_id = ${memId}`
+                );
+                if (vecRow[0]?.embedding) {
+                  await db.run(sql`
+                    INSERT OR REPLACE INTO memories_vec (memory_id, embedding)
+                    VALUES (${promotedId}, ${vecRow[0].embedding})
+                  `);
+                }
+              } catch { /* promotion is best-effort */ }
             }
           }
 

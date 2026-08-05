@@ -54,6 +54,10 @@ export async function getDb(): Promise<Db> {
   // Sweep stale locks every 60s
   setInterval(() => sweepExpiredLocks(_db!), 60_000).unref();
 
+  if (!process.env.CODEMEM_EMBED_URL) {
+    console.warn("[codemem-libsql] CODEMEM_EMBED_URL not set — semantic search disabled, FTS5 only");
+  }
+
   return _db;
 }
 

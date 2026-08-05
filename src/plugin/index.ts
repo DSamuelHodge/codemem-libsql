@@ -19,6 +19,7 @@
  */
 
 import type { Plugin } from "@opencode-ai/plugin";
+import { sql } from "drizzle-orm";
 import {
   getDb,
   createSession,
@@ -28,9 +29,13 @@ import {
   CHECKPOINT_EVERY_N_TURNS,
   type SessionState,
 } from "./context.js";
-import { enqueueEvent, writeCheckpoint } from "../db/write.js";
+import {
+  enqueueEvent, writeCheckpoint,
+  readLatestCheckpoint, readLatestCheckpointForProject,
+  type CheckpointData,
+} from "../db/write.js";
 import { buildMemoryPack } from "../db/retrieve.js";
-import { readLatestCheckpoint } from "../db/write.js";
+import { writeMemoryMd, writeCheckpointMd } from "./render.js";
 import { startObserver } from "../observer/observer.js";
 
 // ─────────────────────────────────────────────
@@ -78,6 +83,8 @@ export const CodememLibsql: Plugin = async ({ client, directory }) => {
         const state = getSession(sessionId);
         if (state) {
           await maybeWriteCheckpoint(db, state, true);
+          // Fire-and-forget: render checkpoint.md to project root
+          writeCheckpointMd(db, sessionId, directory).catch(() => {});
         }
         deleteSession(sessionId);
       }
@@ -217,7 +224,10 @@ export const CodememLibsql: Plugin = async ({ client, directory }) => {
     // 2. Latest checkpoint ("where you left off")
     if (sessionId) {
       try {
-        const cp = await readLatestCheckpoint(db, sessionId);
+        let cp = await readLatestCheckpoint(db, sessionId);
+        if (!cp) {
+          cp = await readLatestCheckpointForProject(db, pId);
+        }
         if (cp) {
           const cpLines = [
             "## Where you left off",
@@ -272,8 +282,13 @@ export const CodememLibsql: Plugin = async ({ client, directory }) => {
     const state = getSession(input.sessionID);
     if (!state) return;
 
+    // Generate checkpoint fields via LLM — OUTSIDE the transaction
+    const cpUrl = process.env.CODEMEM_COMPRESS_URL ?? "https://api.anthropic.com/v1/messages";
+    const cpKey = process.env.ANTHROPIC_API_KEY;
+    const generatedFields = await generateCheckpointFields(state, cpUrl, cpKey);
+
     // Write checkpoint transactionally — no file, no race
-    const cpId = await maybeWriteCheckpoint(db, state, true);
+    const cpId = await maybeWriteCheckpoint(db, state, true, generatedFields);
 
     // Inject memory pack so the compactor includes relevant context
     const query = state.lastUserMessage ?? "session progress";
@@ -320,6 +335,61 @@ Decisions: ${cp.decisions ? JSON.parse(cp.decisions).join("; ") : "none"}
         pendingEvents: state.pendingEvents.length,
       },
     });
+
+    // Fire-and-forget: render MEMORY.md to project root
+    writeMemoryMd(db, state.projectId, directory).catch(() => {});
+  }
+
+  // ─────────────────────────────────────────────
+  // Checkpoint field generation — calls the LLM to extract structured
+  // checkpoint fields from session context. Runs OUTSIDE the transaction
+  // so the write lock is held for milliseconds, not API-call duration.
+  // ─────────────────────────────────────────────
+
+  async function generateCheckpointFields(
+    state: SessionState,
+    compressionUrl: string,
+    compressionKey?: string,
+  ): Promise<Partial<CheckpointData>> {
+    try {
+      const mems = await db.all<{ title: string; body: string; kind: string }>(
+        sql`SELECT title, body, kind FROM memories
+            WHERE session_id = ${state.sessionId} AND active = 1
+            ORDER BY created_at DESC LIMIT 10`
+      );
+
+      const res = await fetch(compressionUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type":  "application/json",
+          ...(compressionKey ? { "x-api-key": compressionKey } : {}),
+        },
+        body: JSON.stringify({
+          model:      process.env.CODEMEM_COMPRESS_MODEL ?? "claude-haiku-4-5-20251001",
+          max_tokens: 300,
+          messages: [{
+            role: "user",
+            content: `Given the following session context, extract structured checkpoint fields.
+Return ONLY a JSON object with these keys: goal, lastAction, nextAction, blockers, decisions (array), openQuestions (array), filesChanged (array), contextNotes.
+
+Last user message: ${state.lastUserMessage ?? "(none)"}
+Turn count: ${state.turnCount}
+Recent memories:
+${mems.map((m: { kind: string; title: string; body: string }) => `- [${m.kind}] ${m.title}: ${m.body}`).join("\n")}`,
+          }],
+        }),
+      });
+
+      if (!res.ok) return {};
+
+      const data = await res.json() as { content: { type: string; text: string }[] };
+      const textBlock = data.content.find(b => b.type === "text");
+      if (!textBlock) return {};
+
+      return JSON.parse(textBlock.text.trim());
+    } catch {
+      return {};
+    }
   }
 
   // ─────────────────────────────────────────────
@@ -329,19 +399,19 @@ Decisions: ${cp.decisions ? JSON.parse(cp.decisions).join("; ") : "none"}
   async function maybeWriteCheckpoint(
     db: Awaited<ReturnType<typeof getDb>>,
     state: SessionState,
-    force: boolean
+    force: boolean,
+    generatedFields?: Partial<CheckpointData>,
   ): Promise<string | null> {
     if (!force && state.turnCount % CHECKPOINT_EVERY_N_TURNS !== 0) return null;
 
     try {
       const cpId = await writeCheckpoint(db, {
-        projectId:  state.projectId,
-        sessionId:  state.sessionId,
-        status:     "active",
-        turnCount:  state.turnCount,
-        // goal / next_action / etc. are filled by the LLM via the compaction hook;
-        // here we write what we know programmatically
-        contextNotes: `${state.pendingEvents.length} events pending compression`,
+        projectId:     state.projectId,
+        sessionId:     state.sessionId,
+        status:        "active",
+        turnCount:     state.turnCount,
+        contextNotes:  `${state.pendingEvents.length} events pending compression`,
+        ...generatedFields,
       });
       state.lastCheckpointId = cpId;
       return cpId;
