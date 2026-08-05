@@ -38,7 +38,8 @@
   "devDependencies": {
     "@opencode-ai/plugin": "^1.2.0",
     "drizzle-kit":         "^0.31.0",
-    "typescript":          "^5.5.0"
+    "typescript":          "^5.5.0",
+    "vitest":              "^3.2.0"
   },
   "engines": { "node": ">=20", "bun": ">=1.1" },
   "keywords": ["opencode","codemem","mimocode","libsql","turso","memory","plugin","sqlite","vector-search"],

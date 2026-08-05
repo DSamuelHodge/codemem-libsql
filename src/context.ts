@@ -9,8 +9,8 @@
  * Each session entry is created on session.created and deleted on session.deleted.
  */
 
-import { createDb, runMigrations, type DbConfig } from "../db/migrate.js";
-import { sweepExpiredLocks } from "../db/write.js";
+import { createDb, runMigrations, type DbConfig } from "./db/migrate.js";
+import { sweepExpiredLocks } from "./db/write.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 

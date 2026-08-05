@@ -326,13 +326,6 @@ CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
   VALUES ('delete', old.rowid, old.title, old.body, COALESCE(old.tags, ''));
 END;
 
--- vec0: native vector search (libSQL extension — no JS fallback needed)
--- 384 dims = all-MiniLM-L6-v2 (opencode-mem default); swap for 1536 if using OpenAI
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
-  memory_id TEXT PRIMARY KEY,
-  embedding FLOAT[384]
-);
-
 -- Rendered view: MEMORY.md content as a SQL query — human-readable, never the source
 -- SELECT scope, kind, title, body FROM memory_view ORDER BY scope, created_at DESC;
 CREATE VIEW IF NOT EXISTS memory_view AS
@@ -356,4 +349,15 @@ CREATE VIEW IF NOT EXISTS memory_view AS
   FROM memories m
   LEFT JOIN session_summaries ss ON ss.session_id = m.session_id
   WHERE m.active = 1;
+`;
+
+// vec0 is a libSQL extension only available in Turso/libSQL server builds
+// When running locally with @libsql/client npm package, this will fail gracefully
+export const VEC0_SQL = /* sql */ `
+-- vec0: native vector search (libSQL extension — no JS fallback needed)
+-- 384 dims = all-MiniLM-L6-v2 (opencode-mem default); swap for 1536 if using OpenAI
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
+  memory_id TEXT PRIMARY KEY,
+  embedding FLOAT[384]
+);
 `;

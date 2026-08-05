@@ -18,7 +18,7 @@
 
 import { eq, sql, and } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
-import type { Db } from "./context.js";
+import type { Db } from "../context.js";
 import { rawEvents, type MemoryKind } from "../db/schema.js";
 import { upsertMemory } from "../db/write.js";
 import { upsertEmbedding } from "../db/retrieve.js";

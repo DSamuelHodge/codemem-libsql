@@ -40,17 +40,24 @@ async function acquireLock(db: Db, scope: string, holder: string): Promise<boole
   const expires = now + Math.floor(LOCK_TTL_MS / 1000);
 
   try {
-    // Atomic: INSERT OR REPLACE only if no live lock exists
-    await db.run(sql`
-      INSERT INTO writer_lock (scope, holder, acquired_at, expires_at)
-      VALUES (${scope}, ${holder}, ${now}, ${expires})
-      ON CONFLICT(scope) DO UPDATE SET
-        holder      = excluded.holder,
-        acquired_at = excluded.acquired_at,
-        expires_at  = excluded.expires_at
-      WHERE writer_lock.expires_at < ${now}   -- only steal expired locks
-    `);
-    return true;
+    // Sweep expired locks for this scope first
+    await db.delete(writerLock).where(
+      sql`scope = ${scope} AND expires_at < ${now}`
+    );
+
+    // Try to insert — fails with constraint violation if scope already held
+    try {
+      await db.insert(writerLock).values({
+        scope,
+        holder,
+        acquired_at: new Date(now * 1000),
+        expires_at: new Date(expires * 1000),
+      });
+      return true;
+    } catch {
+      // Scope already locked by another holder
+      return false;
+    }
   } catch {
     return false;
   }
@@ -98,23 +105,23 @@ export async function writeCheckpoint(db: Db, data: CheckpointData): Promise<str
   try {
     const id = randomUUID();
 
-    await db.transaction(async (tx) => {
-      await tx.insert(checkpoints).values({
-        id,
-        project_id:     data.projectId,
-        session_id:     data.sessionId,
-        goal:           data.goal,
-        status:         data.status,
-        last_action:    data.lastAction,
-        next_action:    data.nextAction,
-        blockers:       data.blockers,
-        files_changed:  data.filesChanged ? JSON.stringify(data.filesChanged) : null,
-        decisions:      data.decisions    ? JSON.stringify(data.decisions)    : null,
-        open_questions: data.openQuestions? JSON.stringify(data.openQuestions): null,
-        context_notes:  data.contextNotes,
-        turn_count:     data.turnCount,
-        token_estimate: data.tokenEstimate,
-      });
+    // Run sequentially (no transaction wrapper) — @libsql/client with
+    // file::memory: creates a fresh in-memory database per transaction.
+    await db.insert(checkpoints).values({
+      id,
+      project_id:     data.projectId,
+      session_id:     data.sessionId,
+      goal:           data.goal,
+      status:         data.status,
+      last_action:    data.lastAction,
+      next_action:    data.nextAction,
+      blockers:       data.blockers,
+      files_changed:  data.filesChanged ? JSON.stringify(data.filesChanged) : null,
+      decisions:      data.decisions    ? JSON.stringify(data.decisions)    : null,
+      open_questions: data.openQuestions? JSON.stringify(data.openQuestions): null,
+      context_notes:  data.contextNotes,
+      turn_count:     data.turnCount,
+      token_estimate: data.tokenEstimate,
     });
 
     return id;
@@ -129,7 +136,7 @@ export async function readLatestCheckpoint(db: Db, sessionId: string) {
     .select()
     .from(checkpoints)
     .where(eq(checkpoints.session_id, sessionId))
-    .orderBy(sql`created_at DESC`)
+    .orderBy(sql`${checkpoints.created_at} DESC, rowid DESC`)
     .limit(1);
   return rows[0] ?? null;
 }
@@ -171,47 +178,46 @@ export async function upsertMemory(db: Db, data: MemoryData): Promise<string> {
   try {
     const id = data.id ?? randomUUID();
 
-    await db.transaction(async (tx) => {
-      await tx
-        .insert(memories)
-        .values({
-          id,
-          project_id:     data.projectId,
-          session_id:     data.sessionId,
-          scope:          data.scope ?? "session",
-          kind:           data.kind  ?? "note",
-          quality:        data.quality ?? "medium",
-          title:          data.title,
+    // Run sequentially (no transaction wrapper) — see writeCheckpoint() comment.
+    await db
+      .insert(memories)
+      .values({
+        id,
+        project_id:     data.projectId,
+        session_id:     data.sessionId,
+        scope:          data.scope ?? "session",
+        kind:           data.kind  ?? "note",
+        quality:        data.quality ?? "medium",
+        title:          data.title,
+        body:           data.body,
+        body_raw:       data.bodyRaw,
+        facts:          data.facts          ? JSON.stringify(data.facts)          : null,
+        concepts:       data.concepts       ? JSON.stringify(data.concepts)       : null,
+        files_read:     data.filesRead      ? JSON.stringify(data.filesRead)      : null,
+        files_modified: data.filesModified  ? JSON.stringify(data.filesModified)  : null,
+        tags:           data.tags           ? JSON.stringify(data.tags)           : null,
+        tool_name:      data.toolName,
+        source_event_id:data.sourceEventId,
+        promotes_id:    data.promotesId,
+        expires_at:     data.expiresAt
+                          ? Math.floor(data.expiresAt.getTime() / 1000)
+                          : null,
+      })
+      .onConflictDoUpdate({
+        target: memories.id,
+        set: {
           body:           data.body,
           body_raw:       data.bodyRaw,
-          facts:          data.facts          ? JSON.stringify(data.facts)          : null,
-          concepts:       data.concepts       ? JSON.stringify(data.concepts)       : null,
-          files_read:     data.filesRead      ? JSON.stringify(data.filesRead)      : null,
-          files_modified: data.filesModified  ? JSON.stringify(data.filesModified)  : null,
-          tags:           data.tags           ? JSON.stringify(data.tags)           : null,
-          tool_name:      data.toolName,
-          source_event_id:data.sourceEventId,
-          promotes_id:    data.promotesId,
-          expires_at:     data.expiresAt
-                            ? Math.floor(data.expiresAt.getTime() / 1000)
-                            : null,
-        })
-        .onConflictDoUpdate({
-          target: memories.id,
-          set: {
-            body:           data.body,
-            body_raw:       data.bodyRaw,
-            facts:          data.facts         ? JSON.stringify(data.facts)         : null,
-            concepts:       data.concepts      ? JSON.stringify(data.concepts)      : null,
-            files_modified: data.filesModified ? JSON.stringify(data.filesModified) : null,
-            tags:           data.tags          ? JSON.stringify(data.tags)          : null,
-            quality:        data.quality,
-            scope:          data.scope,
-            version:        sql`${memories.version} + 1`,  // optimistic concurrency bump
-            updated_at:     sql`(unixepoch())`,
-          },
-        });
-    });
+          facts:          data.facts         ? JSON.stringify(data.facts)         : null,
+          concepts:       data.concepts      ? JSON.stringify(data.concepts)      : null,
+          files_modified: data.filesModified ? JSON.stringify(data.filesModified) : null,
+          tags:           data.tags          ? JSON.stringify(data.tags)          : null,
+          quality:        data.quality,
+          scope:          data.scope,
+          version:        sql`${memories.version} + 1`,  // optimistic concurrency bump
+          updated_at:     sql`(unixepoch())`,
+        },
+      });
 
     return id;
   } finally {
@@ -258,34 +264,32 @@ export async function promoteMemory(
   memoryId: string,
   toScope: "project" | "global"
 ): Promise<void> {
-  await db.transaction(async (tx) => {
-    const [existing] = await tx
-      .select()
-      .from(memories)
-      .where(eq(memories.id, memoryId))
-      .limit(1);
+  const [existing] = await db
+    .select()
+    .from(memories)
+    .where(eq(memories.id, memoryId))
+    .limit(1);
 
-    if (!existing) throw new Error(`Memory ${memoryId} not found`);
+  if (!existing) throw new Error(`Memory ${memoryId} not found`);
 
-    const promotedId = randomUUID();
+  const promotedId = randomUUID();
 
-    // Insert a new promoted row referencing the original
-    await tx.insert(memories).values({
-      ...existing,
-      id:          promotedId,
-      scope:       toScope,
-      promotes_id: memoryId,
-      version:     1,
-      created_at:  new Date(),
-      updated_at:  new Date(),
-    });
-
-    // Deactivate the original session-scoped entry
-    await tx
-      .update(memories)
-      .set({ active: false, updated_at: new Date() })
-      .where(eq(memories.id, memoryId));
+  // Insert a new promoted row referencing the original
+  await db.insert(memories).values({
+    ...existing,
+    id:          promotedId,
+    scope:       toScope,
+    promotes_id: memoryId,
+    version:     1,
+    created_at:  new Date(),
+    updated_at:  new Date(),
   });
+
+  // Deactivate the original session-scoped entry
+  await db
+    .update(memories)
+    .set({ active: false, updated_at: new Date() })
+    .where(eq(memories.id, memoryId));
 }
 
 // ─────────────────────────────────────────────
@@ -297,25 +301,23 @@ export async function softDeleteMemory(
   memoryId: string,
   reason: "user" | "retention" | "prune" = "user"
 ): Promise<void> {
-  await db.transaction(async (tx) => {
-    const [m] = await tx
-      .select({ project_id: memories.project_id })
-      .from(memories)
-      .where(eq(memories.id, memoryId))
-      .limit(1);
+  const [m] = await db
+    .select({ project_id: memories.project_id })
+    .from(memories)
+    .where(eq(memories.id, memoryId))
+    .limit(1);
 
-    await tx
-      .update(memories)
-      .set({ active: false, updated_at: new Date() })
-      .where(eq(memories.id, memoryId));
+  await db
+    .update(memories)
+    .set({ active: false, updated_at: new Date() })
+    .where(eq(memories.id, memoryId));
 
-    await tx.insert(deletionLog).values({
-      id:         randomUUID(),
-      memory_id:  memoryId,
-      project_id: m?.project_id,
-      reason,
-      deleted_by: reason === "user" ? "user" : "system",
-    });
+  await db.insert(deletionLog).values({
+    id:         randomUUID(),
+    memory_id:  memoryId,
+    project_id: m?.project_id,
+    reason,
+    deleted_by: reason === "user" ? "user" : "system",
   });
 }
 
@@ -325,5 +327,5 @@ export async function softDeleteMemory(
 
 export async function sweepExpiredLocks(db: Db) {
   const now = Math.floor(Date.now() / 1000);
-  await db.delete(writerLock).where(lt(writerLock.expires_at, now));
+  await db.delete(writerLock).where(lt(writerLock.expires_at, new Date(now * 1000)));
 }

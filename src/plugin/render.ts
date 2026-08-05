@@ -16,7 +16,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { writeFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
-import type { Db } from "./context.js";
+import type { Db } from "../context.js";
 import { memories, checkpoints } from "../db/schema.js";
 
 // ─────────────────────────────────────────────

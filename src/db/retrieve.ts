@@ -73,6 +73,9 @@ async function searchFts(
       ${opts.scopes?.length
         ? sql`AND m.scope IN (${sql.join(opts.scopes.map(s => sql`${s}`), sql`, `)})`
         : sql``}
+      ${opts.kinds?.length
+        ? sql`AND m.kind IN (${sql.join(opts.kinds.map(k => sql`${k}`), sql`, `)})`
+        : sql``}
     ORDER BY bm25 DESC
     LIMIT ${(opts.limit ?? 20) * 2}
   `);
@@ -101,21 +104,31 @@ async function searchVec(
   // vec0 expects a JSON array of floats
   const embeddingJson = JSON.stringify(Array.from(opts.embedding));
 
-  const rows = await db.all<{ memory_id: string; distance: number }>(sql`
-    SELECT
-      v.memory_id,
-      vec_distance_cosine(v.embedding, vec_f32(${embeddingJson})) AS distance
-    FROM memories_vec v
-    JOIN memories m ON m.id = v.memory_id
-    WHERE
-      m.project_id = ${opts.projectId}
-      AND m.active = 1
-      ${opts.scopes?.length
-        ? sql`AND m.scope IN (${sql.join(opts.scopes.map(s => sql`${s}`), sql`, `)})`
-        : sql``}
-    ORDER BY distance ASC
-    LIMIT ${(opts.limit ?? 20) * 2}
-  `);
+  let rows: { memory_id: string; distance: number }[];
+  try {
+    rows = await db.all<{ memory_id: string; distance: number }>(sql`
+      SELECT
+        v.memory_id,
+        vec_distance_cosine(v.embedding, vec_f32(${embeddingJson})) AS distance
+      FROM memories_vec v
+      JOIN memories m ON m.id = v.memory_id
+      WHERE
+        m.project_id = ${opts.projectId}
+        AND m.active = 1
+        ${opts.scopes?.length
+          ? sql`AND m.scope IN (${sql.join(opts.scopes.map(s => sql`${s}`), sql`, `)})`
+          : sql``}
+      ORDER BY distance ASC
+      LIMIT ${(opts.limit ?? 20) * 2}
+    `);
+  } catch (e: any) {
+    // memories_vec may not exist if vec0 extension is unavailable
+    const msg = e.message ?? e.cause?.message ?? String(e);
+    if (msg.includes('no such table') || msg.includes('no such module') || msg.includes('vec0')) {
+      return new Map();
+    }
+    throw e;
+  }
 
   const scores = new Map<string, number>();
   if (rows.length === 0) return scores;
@@ -282,10 +295,20 @@ export async function upsertEmbedding(
 ): Promise<void> {
   const embeddingJson = JSON.stringify(Array.from(embedding));
 
-  await db.run(sql`
-    INSERT INTO memories_vec (memory_id, embedding)
-    VALUES (${memoryId}, vec_f32(${embeddingJson}))
-    ON CONFLICT(memory_id) DO UPDATE SET
-      embedding = excluded.embedding
-  `);
+  try {
+    await db.run(sql`
+      INSERT INTO memories_vec (memory_id, embedding)
+      VALUES (${memoryId}, vec_f32(${embeddingJson}))
+      ON CONFLICT(memory_id) DO UPDATE SET
+        embedding = excluded.embedding
+    `);
+  } catch (e: any) {
+    // memories_vec may not exist if vec0 extension is unavailable
+    const msg = e.message ?? e.cause?.message ?? String(e);
+    if (msg.includes('no such table') || msg.includes('no such module') || msg.includes('vec0')) {
+      console.warn(`[codemem-libsql] memories_vec not available — embedding not stored`);
+    } else {
+      throw e;
+    }
+  }
 }
