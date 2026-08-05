@@ -1,0 +1,46 @@
+{
+  "name": "codemem-libsql",
+  "version": "0.1.0",
+  "description": "libSQL/Turso storage layer for codemem — transactional writes, native vec0, optional team sync",
+  "type": "module",
+  "exports": {
+    ".":                   "./dist/plugin/index.js",
+    "./schema":            "./dist/db/schema.js",
+    "./write":             "./dist/db/write.js",
+    "./retrieve":          "./dist/db/retrieve.js",
+    "./migrate":           "./dist/db/migrate.js",
+    "./observer":          "./dist/observer/observer.js",
+    "./render":            "./dist/plugin/render.js"
+  },
+  "scripts": {
+    "build":               "tsc",
+    "typecheck":           "tsc --noEmit",
+    "db:generate":         "drizzle-kit generate",
+    "db:migrate":          "drizzle-kit migrate",
+    "db:push":             "drizzle-kit push",
+    "db:push:turso":       "drizzle-kit push --config=drizzle.turso.config.ts",
+    "db:studio":           "drizzle-kit studio",
+    "db:check":            "drizzle-kit check",
+    "migrate:codemem":     "CODEMEM_MIGRATE_FROM=codemem node dist/db/migrate.js",
+    "migrate:opencodemem": "CODEMEM_MIGRATE_FROM=opencode-mem node dist/db/migrate.js"
+  },
+  "dependencies": {
+    "@libsql/client": "^0.14.0",
+    "drizzle-orm":    "^0.44.0"
+  },
+  "peerDependencies": {
+    "@opencode-ai/plugin": ">=1.2.0",
+    "codemem":             ">=0.36.0"
+  },
+  "peerDependenciesMeta": {
+    "codemem": { "optional": true }
+  },
+  "devDependencies": {
+    "@opencode-ai/plugin": "^1.2.0",
+    "drizzle-kit":         "^0.31.0",
+    "typescript":          "^5.5.0"
+  },
+  "engines": { "node": ">=20", "bun": ">=1.1" },
+  "keywords": ["opencode","codemem","mimocode","libsql","turso","memory","plugin","sqlite","vector-search"],
+  "license": "MIT"
+}

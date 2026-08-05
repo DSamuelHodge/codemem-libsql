@@ -1,0 +1,13 @@
+{
+  "version": "7",
+  "dialect": "turso",
+  "entries": [
+    {
+      "idx":       0,
+      "version":   "7",
+      "when":      1722816000,
+      "tag":       "0001_initial_schema",
+      "breakpoints": true
+    }
+  ]
+}
