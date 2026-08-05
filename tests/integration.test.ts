@@ -6,10 +6,12 @@
  *   2. Write path — transactional checkpoint + lock acquisition + concurrency guard
  *   3. Retrieval  — FTS5 BM25 + vec0 hybrid search, scoring, pack assembly
  *
- * Run:  bunx --bun vitest run
+ * Run:  npx vitest run
  * Deps: vitest (dev), @libsql/client, drizzle-orm
  *
- * Tests use in-memory libSQL (:memory:) — no files written.
+ * Tests use file-based temp DBs so that db.transaction() works correctly.
+ * @libsql/client's :memory: creates a private per-connection DB, which causes
+ * transactions to lose tables created outside the transaction.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
@@ -27,13 +29,16 @@ import { hybridSearch, buildMemoryPack, upsertEmbedding } from "../src/db/retrie
 import { sql, eq }                        from "drizzle-orm";
 import { memories, writerLock }           from "../src/db/schema.js";
 import { randomUUID }                     from "node:crypto";
+import { tmpdir }                         from "node:os";
+import { join }                           from "node:path";
 
 // ─────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────
 
 function makeDb() {
-  return createDb({ localPath: ":memory:" });
+  const unique = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return createDb({ localPath: join(tmpdir(), `codemem-test-${unique}.db`) });
 }
 
 async function hasVec0(db: ReturnType<typeof makeDb>): Promise<boolean> {

@@ -371,8 +371,7 @@ export async function runMigrations(
     // First run — table doesn't exist yet, will be created by M001
   }
 
-  // Collect all pending migrations (all must run in one transaction
-  // because @libsql/client with file::memory: doesn't persist across transactions)
+  // Collect all pending migrations — all are committed atomically in one transaction
   const pending: Migration[] = [];
   for (const m of MIGRATIONS) {
     if (!applied.has(m.version)) {
@@ -386,21 +385,22 @@ export async function runMigrations(
   if (pending.length > 0) {
     console.log(`[codemem-libsql] applying ${pending.length} migration(s): ${pending.map(m => m.version).join(', ')}`);
 
-    // Run all migration statements sequentially (no transaction wrapper).
-    // @libsql/client with file::memory: creates a fresh in-memory database
-    // per transaction, so wrapping in db.transaction() causes tables to vanish.
-    for (const m of pending) {
-      const stmts = splitSqlStatements(m.up);
+    // Run all migration statements in a single transaction for atomicity.
+    // All pending migrations are committed together or all rolled back.
+    await db.transaction(async (tx) => {
+      for (const m of pending) {
+        const stmts = splitSqlStatements(m.up);
 
-      for (const stmt of stmts) {
-        await db.run(sql.raw(stmt));
+        for (const stmt of stmts) {
+          await tx.run(sql.raw(stmt));
+        }
+
+        await tx.run(sql`
+          INSERT INTO schema_migrations (version, description)
+          VALUES (${m.version}, ${m.description})
+        `);
       }
-
-      await db.run(sql`
-        INSERT INTO schema_migrations (version, description)
-        VALUES (${m.version}, ${m.description})
-      `);
-    }
+    });
 
     console.log(`[codemem-libsql] migrations done`);
   }
